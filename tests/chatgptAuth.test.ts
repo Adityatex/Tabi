@@ -78,7 +78,13 @@ describe('starting a sign-in', () => {
     expect(again.get('client_id')).toBe(CLIENT);
     expect(again.get('login_hint')).toBe('ada@example.com');
     expect(again.has('agent_name_hint')).toBe(false);
-    expect(new URL((await startSignIn(auth, { fresh: true })).url).searchParams.get('client_id')).toBe(DYNAMIC_CLIENT);
+    for (const saved of [auth, { ...auth, account: account() }]) {
+      const fresh = new URL((await startSignIn(saved, { fresh: true })).url).searchParams;
+      expect(fresh.get('client_id')).toBe(DYNAMIC_CLIENT);
+      expect(fresh.get('ext_agent_host_id')).toBe(HOST);
+      expect(fresh.get('prompt')).toBe('select_account');
+      expect(fresh.has('login_hint')).toBe(false);
+    }
   });
 });
 
@@ -153,6 +159,17 @@ describe('finishing a sign-in', () => {
     const { fetchFn } = authServer(() => ({ body: { access_token: 'a', refresh_token: 'r', id_token: token, scope: '' } }));
     await expect(completeSignIn(auth, pending, `${pending.redirectUri}?code=c1&state=${pending.state}`, fetchFn)).rejects.toThrow(/different ChatGPT account from ada@example.com/);
   });
+
+  it('never carries the old email into a new account with no email claim', async () => {
+    const auth = { hostId: HOST, account: account() };
+    const { pending } = await startSignIn(auth, { fresh: true });
+    const token = await idToken({ nonce: pending.nonce, sub: 'user-2', aud: 'oaiapp_other', email: undefined });
+    const { fetchFn } = authServer(() => ({ body: { access_token: 'a', refresh_token: 'r', id_token: token } }));
+    const next = await completeSignIn(auth, pending, `${pending.redirectUri}?code=c1&state=${pending.state}&client_id=oaiapp_other`, fetchFn);
+    expect(next.account?.email).not.toBe(auth.account.email);
+    expect(next.lastClient?.sub).toBe('user-2');
+    expect(auth.account.sub).toBe('user-1');
+  });
 });
 
 describe('access tokens', () => {
@@ -193,6 +210,14 @@ describe('access tokens', () => {
 });
 
 describe('signing out', () => {
+  it('revokes the latest token without letting a concurrent refresh restore the account', async () => {
+    const store = memoryStore({ hostId: HOST, account: account({ expiresAt: 0 }) });
+    const { fetchFn, calls } = authServer(() => ({ body: { access_token: 'at-2', refresh_token: 'rt-2' } }));
+    await Promise.all([accessToken(store, fetchFn), signOut(store, fetchFn)]);
+    expect(store.auth.account).toBeUndefined();
+    expect(calls.find((c) => c.url.endsWith('/oauth/revoke'))?.form?.get('token')).toBe('rt-2');
+  });
+
   it('revokes the refresh token and forgets the tokens, keeping the client', async () => {
     const store = memoryStore({ hostId: HOST, account: account(), lastClient: { clientId: CLIENT, sub: 'user-1', email: 'ada@example.com' } });
     const { fetchFn, calls } = authServer(() => ({ body: {} }));

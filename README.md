@@ -43,6 +43,8 @@ The first time you open Tabi, it offers **Continue with ChatGPT**, or a provider
 
 **Your ChatGPT plan.** With a paid ChatGPT plan, click **Continue with ChatGPT** and sign in on OpenAI's page. Tabi's requests then use your plan, with no API key, and count toward its usage (on Plus, the 5-hour limit is shared with ChatGPT and your other apps; see it under **Manage usage**). This uses OpenAI's [Sign in with ChatGPT](https://developers.openai.com/siwc) for open-source apps, which is in preview. OpenAI decides which plans can be used in other apps; if yours can't, you can still sign in, and Settings says so.
 
+To change accounts, open **Settings › Models & keys** and select **ChatGPT plan**. Choose **Switch account** beside your email. Closing the sign-in window keeps your current account. **Sign out** disconnects ChatGPT from Tabi and leaves your browser’s ChatGPT session alone. When signed out, choose **Use another account** to skip the previous account’s sign-in hint.
+
 | Provider | Get a key | Notes |
 |---|---|---|
 | ChatGPT plan | none: sign in | A paid plan OpenAI allows. Uses OpenAI's Responses API |

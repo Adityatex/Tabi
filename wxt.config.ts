@@ -3,6 +3,8 @@ import { defineConfig } from 'wxt';
 export default defineConfig({
   modules: ['@wxt-dev/module-react'],
   vite: () => ({
+    // The Chrome Web Store build (lib/build.ts, npm run zip:store)
+    define: { __TABI_STORE__: JSON.stringify(process.env.TABI_STORE === '1') },
     css: {
       postcss: {
         plugins: [
@@ -16,7 +18,7 @@ export default defineConfig({
     name: 'Tabi',
     short_name: 'Tabi',
     version: '1.0.0',
-    description: 'Tabi works across your tabs for you: it reads pages, fills in forms and carries out tasks, using your own AI provider key.',
+    description: 'Tabi works across your tabs for you: it reads pages, fills in forms and carries out tasks, with your own AI key or ChatGPT plan.',
     // The toolbar icon: one colour, never animated; the worker swaps in the dark-toolbar ink and the amber dot
     action: {
       default_title: 'Tabi',

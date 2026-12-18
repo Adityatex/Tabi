@@ -37,6 +37,16 @@ jobs:
       - name: Build tabi-mcp
         run: npm --prefix mcp run build
 
+      # The Chrome Web Store package: built, checked (store/zip.mjs), then the ordinary build is put back
+      - name: Store package
+        run: npm run zip:store
+
+      - name: Upload store package
+        uses: actions/upload-artifact@v4
+        with:
+          name: tabi-chrome-store
+          path: .output/tabi-*-chrome-store.zip
+
       - name: Upload unpacked extension
         uses: actions/upload-artifact@v4
         with:

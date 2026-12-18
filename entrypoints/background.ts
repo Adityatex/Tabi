@@ -13,6 +13,7 @@ import { formatError, withTimeout } from '@/lib/utils/errorHandler';
 import { providerPool, modelLabel, type FallbackResult } from '@/lib/api/fallback';
 import { trustedClick, trustedKey, trustedType, releaseTab, watchDetach, debuggerScreenshot, debuggerEvaluate } from '@/lib/agent/trustedInput';
 import { CODE_TIMEOUT_MS } from '@/lib/agent/customCode';
+import { STORE_BUILD } from '@/lib/build';
 import { EDITOR_MARK, setCodeInPage } from '@/lib/agent/codeEditor';
 import { SITES_KEY, cleanRules, normalizeSite, type SiteRules } from '@/lib/agent/sites';
 import { RUNS_KEY, upsertRun, runHeader, type RunLog } from '@/lib/agent/timeline';
@@ -36,7 +37,7 @@ import { cueOf } from '@/lib/dom/pageCue';
 import { Attention, toolbarIconPaths, type Scheme } from '@/lib/utils/toolbarIcon';
 import { DEFAULT_PORT, isValidToken, normalizeToken } from '@/mcp/src/protocol';
 import {
-  AUTH_KEY, PENDING_KEY, SIGN_IN_TIMEOUT_MS, completeSignIn, isCallback, localAuthStore, readAuth, signOut, startSignIn,
+  AUTH_KEY, PENDING_KEY, SIGN_IN_TIMEOUT_MS, completeSignIn, isCallback, localAuthStore, readAuth, revokeSession, signOut, startSignIn, withAuthLock,
   type PendingSignIn, type SignInStatus,
 } from '@/lib/api/chatgptAuth';
 
@@ -159,7 +160,9 @@ export default defineBackground(() => {
   /** Agent preferences. Trusted input is on unless the user turns it off. */
   async function loadPrefs(): Promise<AgentPrefs> {
     const stored: any = await browser.storage.local.get(PREFS_KEY);
-    return { ...DEFAULT_PREFS, ...(stored[PREFS_KEY] ?? {}) };
+    const prefs: AgentPrefs = { ...DEFAULT_PREFS, ...(stored[PREFS_KEY] ?? {}) };
+    if (STORE_BUILD) prefs.customCode = false;
+    return prefs;
   }
 
   // ---- Agent runner: the loop lives here, not in the page (lib/agent/runner.ts)
@@ -176,8 +179,9 @@ export default defineBackground(() => {
       );
       return { text: value, model: modelLabel(config), unavailable: skipped, imageDropped: !!image && !acceptsImages(config), usage };
     },
-    // run_code (opt-in): in an isolated world through the debugger; the runner checked the code first
-    runCode: (tabId, expression) => debuggerEvaluate(tabId, expression, CODE_TIMEOUT_MS),
+    // run_code (opt-in): in an isolated world through the debugger; the runner checked the code first.
+    // Not in the store build (lib/build.ts)
+    runCode: STORE_BUILD ? undefined : (tabId, expression) => debuggerEvaluate(tabId, expression, CODE_TIMEOUT_MS),
     screenshot: async (tabId, visual) => {
       // Through the debugger when trusted input is on: that works even if the
       // user is looking at another tab. Otherwise only while the tab is visible.
@@ -544,14 +548,25 @@ export default defineBackground(() => {
     // instead of finding it gone.
     await chrome.storage.session.set({ [PENDING_KEY]: { ...pending, answered: true } });
     chrome.windows.remove(windowId).catch(() => {});
+    const stillPending = async () => (await chrome.storage.session.get(PENDING_KEY))[PENDING_KEY]?.state === pending.state;
     let status: SignInStatus;
     try {
       const next = await completeSignIn(await localAuthStore.get(), pending, url);
-      await localAuthStore.set(next);
+      // A sign-out or a newer attempt may have superseded this exchange.
+      const previous = await withAuthLock(async () => {
+        const current = await localAuthStore.get();
+        if (!await stillPending()) return;
+        await localAuthStore.set(next);
+        return current.account;
+      });
       status = { state: 'done', email: next.account!.email, planUsage: next.account!.planUsage };
+      if (previous && previous.clientId !== next.account!.clientId) {
+        status.previousRevoked = await revokeSession(previous);
+      }
     } catch (err) {
       status = { state: 'error', message: (err as Error).message || 'The sign-in didn’t work. Try again.' };
     }
+    if (!await stillPending()) return;
     // The outcome first, then the pending sign-in, so no check sees neither
     await setSignInStatus(status);
     await chrome.storage.session.remove(PENDING_KEY);
@@ -690,8 +705,12 @@ export default defineBackground(() => {
 
           case 'CHATGPT_SIGN_IN': {
             // fresh: register another account rather than signing the last one in again
-            const auth = await localAuthStore.get();
-            await localAuthStore.set(auth); // keeps this browser's host ID from the first sign-in on
+            const auth = await withAuthLock(async () => {
+              const current = await localAuthStore.get();
+              // Persist this browser's host ID before the first registration.
+              if (!current.account && !current.lastClient) await localAuthStore.set(current);
+              return current;
+            });
             const { url, pending } = await startSignIn(auth, { fresh: !!payload?.fresh });
             const old = (await chrome.storage.session.get(PENDING_KEY))[PENDING_KEY] as PendingSignIn | undefined;
             await chrome.storage.session.set({ [PENDING_KEY]: pending, [SIGN_IN_STATUS_KEY]: { state: 'waiting' } });
@@ -718,8 +737,10 @@ export default defineBackground(() => {
           }
 
           case 'CHATGPT_SIGN_OUT': {
-            const revoked = await signOut();
+            const pending = (await chrome.storage.session.get(PENDING_KEY))[PENDING_KEY] as PendingSignIn | undefined;
             await chrome.storage.session.remove([SIGN_IN_STATUS_KEY, PENDING_KEY]);
+            if (pending?.windowId !== undefined && !pending.answered) chrome.windows.remove(pending.windowId).catch(() => {});
+            const revoked = await signOut();
             sendResponse({ success: true, data: { revoked } });
             break;
           }

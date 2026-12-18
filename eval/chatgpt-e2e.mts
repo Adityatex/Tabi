@@ -24,6 +24,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const EXTENSION_DIR = path.join(ROOT, '.output', 'chrome-mv3');
 const headed = process.argv.includes('--headed');
 const CLIENT = 'oaiapp_e2e_client';
+const OTHER_CLIENT = 'oaiapp_e2e_other';
 const subtle = webcrypto.subtle;
 
 let failures = 0;
@@ -38,9 +39,10 @@ async function main(): Promise<void> {
   if (!fs.existsSync(path.join(EXTENSION_DIR, 'manifest.json'))) throw new Error('Build the extension first: npm run build');
   const keys = await subtle.generateKey({ name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' }, true, ['sign', 'verify']);
   const jwk = { ...(await subtle.exportKey('jwk', keys.publicKey)), kid: 'e2e' };
-  const idToken = async (nonce: string) => {
+  const idToken = async (nonce: string, client: string) => {
+    const name = client === OTHER_CLIENT ? 'bob' : 'ada';
     const head = b64url(Buffer.from(JSON.stringify({ alg: 'RS256', kid: 'e2e' })));
-    const body = b64url(Buffer.from(JSON.stringify({ iss: 'https://auth.openai.com', sub: 'user-ada', aud: CLIENT, email: 'ada@example.com', nonce, exp: Math.floor(Date.now() / 1000) + 3600 })));
+    const body = b64url(Buffer.from(JSON.stringify({ iss: 'https://auth.openai.com', sub: `user-${name}`, aud: client, email: `${name}@example.com`, nonce, exp: Math.floor(Date.now() / 1000) + 3600 })));
     return `${head}.${body}.${b64url(new Uint8Array(await subtle.sign('RSASSA-PKCS1-v1_5', keys.privateKey, Buffer.from(`${head}.${body}`))))}`;
   };
 
@@ -63,7 +65,8 @@ async function main(): Promise<void> {
     const json = (body: unknown, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
     if (url.pathname === '/api/accounts/authorize') {
       authorized.push(url.searchParams);
-      const back = `${url.searchParams.get('redirect_uri')}?code=code-${authorized.length}&state=${url.searchParams.get('state')}&client_id=${CLIENT}`;
+      const client = url.searchParams.get('prompt') === 'select_account' ? OTHER_CLIENT : CLIENT;
+      const back = `${url.searchParams.get('redirect_uri')}?code=code-${authorized.length}&state=${url.searchParams.get('state')}&client_id=${client}`;
       return route.fulfill({ contentType: 'text/html', body: `<!doctype html><title>Sign in to ChatGPT</title><h1>Sign in to ChatGPT</h1><p>Tabi wants to use your ChatGPT plan.</p><a id="go" href="${back}">Continue</a>` });
     }
     if (url.pathname === '/.well-known/openid-configuration') return json({ jwks_uri: 'https://auth.openai.com/jwks.json', revocation_endpoint: 'https://auth.openai.com/oauth/revoke' });
@@ -80,7 +83,7 @@ async function main(): Promise<void> {
         const challenge = createHash('sha256').update(form.get('code_verifier') ?? '').digest('base64url');
         if (challenge !== asked.get('code_challenge') || form.get('redirect_uri') !== asked.get('redirect_uri')) return json({ error: 'invalid_grant' }, 400);
         issued++;
-        return json({ access_token: `at-${issued}`, refresh_token: `rt-${issued}`, id_token: await idToken(asked.get('nonce')!), expires_in: 3600, token_type: 'Bearer', scope: 'openid profile email offline_access resource.invoke chatgpt.tokens.use.direct' });
+        return json({ access_token: `at-${issued}`, refresh_token: `rt-${issued}`, id_token: await idToken(asked.get('nonce')!, form.get('client_id')!), expires_in: 3600, token_type: 'Bearer', scope: 'openid profile email offline_access resource.invoke chatgpt.tokens.use.direct' });
       }
       if (form.get('grant_type') === 'refresh_token') {
         issued++;
@@ -201,7 +204,7 @@ async function main(): Promise<void> {
 
     // 5. Signing out, and in again
     await accountCard.getByRole('button', { name: 'Sign out' }).click();
-    await settings.getByText('Signed out of ChatGPT.').waitFor({ timeout: 10_000 }).catch(() => {});
+    await settings.getByText('Signed out of ChatGPT in Tabi.').waitFor({ timeout: 10_000 });
     check('signing out revokes the refresh token at OpenAI', revoked.length === 1 && revoked[0].get('token') === 'rt-2' && revoked[0].get('token_type_hint') === 'refresh_token' && revoked[0].get('client_id') === CLIENT,
       JSON.stringify(revoked.map((r) => Object.fromEntries(r))));
     const signIn = settings.getByTestId('chatgpt-sign-in');
@@ -218,16 +221,41 @@ async function main(): Promise<void> {
     const back = await settings.getByTestId('chatgpt-account').waitFor({ timeout: 15_000 }).then(() => true).catch(() => false);
     check('a sign-in finishes even when the background stopped while it was open', back, await settings.locator('main').innerText().catch(() => ''));
 
-    // 6. Closing the sign-in window cancels it
+    // 6. Switching an eligible account is optional until the new sign-in succeeds.
+    const switchAccount = accountCard.getByRole('button', { name: 'Switch account' });
+    await settings.getByText(/Signed in · \d+ models/).waitFor({ timeout: 10_000 });
+    await switchAccount.click();
+    const switching = await signInWindow().catch(async (err) => {
+      console.error(await accountCard.innerText(), context.pages().map((p) => p.url().split('?')[0]));
+      throw err;
+    });
+    const request = authorized.at(-1)!;
+    check('switching asks for account selection without the old client or email',
+      request.get('client_id') === 'dynamic_agent_client' && request.get('prompt') === 'select_account'
+      && request.get('ext_agent_host_id') === asked.get('ext_agent_host_id') && !request.has('login_hint'));
+    await switching.close();
+    await accountCard.getByText('You closed the sign-in window, so nothing changed.').waitFor({ timeout: 10_000 });
+    check('canceling a switch keeps the current account', (await accountCard.innerText()).includes('ada@example.com') && revoked.length === 1);
+    await switchAccount.click();
+    await (await signInWindow()).locator('#go').click();
+    await accountCard.getByText('bob@example.com').waitFor({ timeout: 15_000 });
+    await settings.getByText(/Signed in · \d+ models/).waitFor({ timeout: 10_000 });
+    check('switching uses the new account and revokes the old session',
+      bearers.at(-1) === 'Bearer at-4' && revoked.at(-1)?.get('token') === 'rt-3' && revoked.at(-1)?.get('client_id') === CLIENT);
+
+    // 7. Signed out, a different account is still an option.
     await settings.getByTestId('chatgpt-account').getByRole('button', { name: 'Sign out' }).click();
     await signIn.waitFor({ timeout: 10_000 });
+    check('sign-out ends the new session and clears the model test', revoked.at(-1)?.get('client_id') === OTHER_CLIENT
+      && revoked.at(-1)?.get('token') === 'rt-4' && !await settings.getByText(/Signed in · \d+ models/).count());
     const third = signInWindow();
-    await signIn.getByRole('button', { name: 'Continue with ChatGPT' }).click();
+    await signIn.getByRole('button', { name: 'Use another account' }).click();
     await (await third).close();
+    check('a different account can be chosen after sign-out', authorized.at(-1)?.get('client_id') === 'dynamic_agent_client' && !authorized.at(-1)?.has('login_hint'));
     const cancelled = await signIn.getByText('You closed the sign-in window, so nothing changed.').waitFor({ timeout: 10_000 }).then(() => true).catch(() => false);
     check('closing the sign-in window cancels it and says so', cancelled, await signIn.innerText().catch(() => ''));
 
-    // 7. Signed out: the panel offers the sign-in again, and a task says what to do
+    // 8. Signed out: the panel offers the sign-in again, and a task says what to do
     const tab = await context.newPage();
     await tab.goto(`${fixtures.baseUrl}/search.html?tab=2`);
     const fresh = await openPanel(context, worker, tab);

@@ -41,8 +41,9 @@ function ChatGPTStart({ onReady }: { onReady: () => void }) {
       const status = res.data;
       if (!status || status.state === 'waiting') return;
       clearInterval(timer);
+      if (status.state === 'idle') return setState({});
       if (status.state === 'error') return setState({ error: status.message });
-      if (!status.planUsage) return setState({ error: `${status.email} can sign in, but its plan can’t be used in other apps (OpenAI decides which plans and workspaces allow it). Use an API key below instead.` });
+      if (!status.planUsage) return setState({ error: `${status.email} can sign in, but its plan can’t be used in other apps. Try another account or use an API key below.` });
       const listed = await send<{ models: { id: string }[] }>('LIST_MODELS', { provider: 'chatgpt' });
       const model = listed.data?.models?.[0]?.id;
       if (!model) return setState({ error: listed.error ?? 'Your ChatGPT plan offered no models Tabi can use.' });
@@ -54,8 +55,8 @@ function ChatGPTStart({ onReady }: { onReady: () => void }) {
     return () => clearInterval(timer);
   }, [state.waiting]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const start = async () => {
-    const res = await send('CHATGPT_SIGN_IN');
+  const start = async (fresh = false) => {
+    const res = await send('CHATGPT_SIGN_IN', { fresh });
     setState(res.success ? { waiting: true } : { error: res.error ?? 'Couldn’t open the sign-in' });
   };
 
@@ -63,7 +64,10 @@ function ChatGPTStart({ onReady }: { onReady: () => void }) {
     <section className="rounded-card border border-border bg-surface p-3 flex flex-col gap-2" data-testid="setup-chatgpt">
       <h2 className="font-semibold">Have a paid ChatGPT plan?</h2>
       <p className="text-[12px] text-muted leading-[1.5]">Use your ChatGPT plan, with no API key. Tabi’s requests count toward your plan’s usage.</p>
-      <ChatGPTButton small onClick={start} disabled={state.waiting || !!state.ok} />
+      <div className="flex items-center flex-wrap gap-2">
+        <ChatGPTButton small onClick={() => start()} disabled={state.waiting || !!state.ok} />
+        {!state.waiting && !state.ok && <button type="button" className="text-[12px] font-medium text-accent" onClick={() => start(true)}>Use another account</button>}
+      </div>
       {state.waiting && <div role="status" className="text-[12px] text-muted">Finish signing in in the window that opened.</div>}
       {state.ok && <div role="status" className="flex items-center gap-[5px] text-[12px] text-green"><Check size={13} aria-hidden />{state.ok}</div>}
       {state.error && <div role="alert" className="flex items-start gap-[5px] text-[12px] text-red [overflow-wrap:anywhere]"><X size={13} className="flex-none mt-px" aria-hidden />{state.error}</div>}

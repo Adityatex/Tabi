@@ -8,6 +8,7 @@ import { accessToken, ChatGPTAuthError, USAGE_URL } from '@/lib/api/chatgptAuth'
 import { readResponses, responsesBody, responsesError } from '@/lib/api/responses';
 import { promptHistory } from '@/lib/agent/history';
 import { MAX_BATCH } from '@/lib/agent/parseAction';
+import { STORE_BUILD } from '@/lib/build';
 import { AGENT_TOOLS, NEXT_ACTIONS_TOOL, toolCallsToResponse, type ToolCall, type ToolDef } from '@/lib/agent/tools';
 
 // Reasoning models (deepseek-v4-pro, o-series) can think for well over 15s on a hard step
@@ -766,7 +767,7 @@ function actionsList(customCode: boolean): string {
 - {"action": "use_skill", "text": "<skill name>"} — Load one of the OTHER SKILLS listed under the goal, when it fits the task
 - {"action": "use_profile"} — Load the user's details listed under MY DETAILS (name, email, address...), when a form needs them
 - {"action": "extract", "text": "<what, e.g. laptops>", "fields": ["name", "price", ...], "follow": <true|false>} — Collect those fields from the list, table or details on this page, in one step. With "follow": true it also reads each listed item's own page for fields the list doesn't show
-- {"action": "done", "summary": "<the result, in Markdown>"} — Task is complete${customCode ? RUN_CODE_ACTION : ''}`;
+- {"action": "done", "summary": "<the result, in Markdown>"} — Task is complete${customCode && !STORE_BUILD ? RUN_CODE_ACTION : ''}`;
 }
 
 /** The agent's user message: the text, plus the screenshot if there is one. */

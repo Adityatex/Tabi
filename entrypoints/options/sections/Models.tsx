@@ -5,7 +5,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowDown, ArrowUp, Check, CircleCheck, CircleX, Ellipsis, Eye, EyeOff, GripVertical, KeyRound, Link, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { PROVIDERS, PROVIDER_IDS, type ProviderId } from '@/lib/api/providers';
-import { USAGE_URL } from '@/lib/api/chatgptAuth';
+import { USAGE_URL, type SignInStatus } from '@/lib/api/chatgptAuth';
 import type { ModelInfo } from '@/lib/api/llmClient';
 import ChatGPTButton from '@/components/ChatGPTButton';
 import ProviderIcon from '@/components/ProviderIcon';
@@ -25,8 +25,6 @@ interface Settings {
 
 const free = (id: ProviderId) => /free/i.test(PROVIDERS[id].note ?? '') || id === 'ollama';
 
-type SignIn = { state: 'idle' } | { state: 'waiting' } | { state: 'done'; email: string; planUsage: boolean } | { state: 'error'; message: string };
-
 /**
  * Sign in with ChatGPT, in place of an API key: "Continue with ChatGPT" opens
  * OpenAI's sign-in in a window; this waits for the background to finish it.
@@ -35,7 +33,9 @@ type SignIn = { state: 'idle' } | { state: 'waiting' } | { state: 'done'; email:
 function ChatGPTSignIn({ account, onSignedIn, onSignedOut }: {
   account: Settings['chatgpt']; onSignedIn: () => void; onSignedOut: () => void;
 }) {
-  const [status, setStatus] = useState<SignIn>({ state: 'idle' });
+  const [status, setStatus] = useState<SignInStatus>({ state: 'idle' });
+  const [busy, setBusy] = useState<'opening' | 'leaving' | null>(null);
+  const disabled = !!busy || status.state === 'waiting';
   const [welcome, setWelcome] = useState(false);
   const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
 
@@ -43,7 +43,7 @@ function ChatGPTSignIn({ account, onSignedIn, onSignedOut }: {
   useEffect(() => {
     if (status.state !== 'waiting') return;
     const timer = setInterval(async () => {
-      const res = await send<SignIn>('CHATGPT_STATUS');
+      const res = await send<SignInStatus>('CHATGPT_STATUS');
       if (!res.success || !res.data || res.data.state === 'waiting') return;
       setStatus(res.data);
       if (res.data.state === 'done') {
@@ -56,18 +56,35 @@ function ChatGPTSignIn({ account, onSignedIn, onSignedOut }: {
 
   const start = async (fresh = false) => {
     setNote(null);
+    setWelcome(false);
+    setBusy('opening');
     const res = await send('CHATGPT_SIGN_IN', { fresh });
+    setBusy(null);
     setStatus(res.success ? { state: 'waiting' } : { state: 'error', message: res.error ?? 'Couldn’t open the sign-in' });
   };
   const leave = async () => {
+    setBusy('leaving');
     const res = await send<{ revoked: boolean }>('CHATGPT_SIGN_OUT');
+    setBusy(null);
+    if (!res.success || !res.data) return setStatus({ state: 'error', message: res.error ?? 'Couldn’t sign out. Try again.' });
     setStatus({ state: 'idle' });
     setWelcome(false);
     setNote(res.data?.revoked === false
       ? { ok: false, text: 'Signed out here, but ChatGPT couldn’t be told. To be sure, disconnect Tabi in ChatGPT’s settings.' }
-      : { ok: true, text: 'Signed out of ChatGPT.' });
+      : { ok: true, text: 'Signed out of ChatGPT in Tabi.' });
     onSignedOut();
   };
+
+  const feedback = (
+    <>
+      {status.state === 'waiting' && <span className="text-[12px] text-muted" role="status">Finish signing in in the window that opened.</span>}
+      {status.state === 'error' && <Notice kind="error">{status.message}</Notice>}
+      {status.state === 'done' && status.previousRevoked === false && (
+        <Notice kind="warn">Tabi switched accounts but couldn’t confirm sign-out for the previous account. You can disconnect Tabi in that account’s ChatGPT settings.</Notice>
+      )}
+      {note && <Notice kind={note.ok ? 'ok' : 'error'}>{note.text}</Notice>}
+    </>
+  );
 
   if (account) {
     return (
@@ -83,17 +100,18 @@ function ChatGPTSignIn({ account, onSignedIn, onSignedOut }: {
           </div>
         )}
         <div className="flex items-center gap-3 flex-wrap">
-          <span className="flex-1 min-w-[220px] flex flex-col">
+          <span className="flex-1 min-w-[220px] flex flex-col [overflow-wrap:anywhere]">
             <span className="text-[13px]">Signed in as <span className="font-medium">{account.email}</span></span>
             <span className={`text-[12px] ${account.planUsage ? 'text-green' : 'text-amber'}`}>{account.planUsage ? 'Using ChatGPT plan' : 'Plan usage isn’t available for this account'}</span>
           </span>
           <a href={USAGE_URL} target="_blank" rel="noreferrer" className="btn btn-secondary h-[34px]">Manage usage</a>
-          <button type="button" className="btn btn-quiet h-[34px]" onClick={leave}>Sign out</button>
+          <button type="button" className="btn btn-secondary h-[34px]" disabled={disabled} onClick={() => start(true)}>Switch account</button>
+          <button type="button" className="btn btn-quiet h-[34px]" disabled={disabled} onClick={leave}>{busy === 'leaving' ? 'Signing out…' : 'Sign out'}</button>
         </div>
         {!account.planUsage && (
           <Notice kind="warn">This account can sign in, but its plan can’t be used in other apps. OpenAI decides which plans and workspaces allow it. Choose another provider, or sign in with another account.</Notice>
         )}
-        {!account.planUsage && <button type="button" className="text-[12px] font-medium text-accent self-start" onClick={() => start(true)}>Use another account</button>}
+        {feedback}
       </div>
     );
   }
@@ -104,11 +122,10 @@ function ChatGPTSignIn({ account, onSignedIn, onSignedOut }: {
         <p className="text-[12px] text-muted mt-[2px] max-w-[560px] [text-wrap:pretty]">Instead of an API key, with a paid ChatGPT plan. Tabi’s requests count toward the plan’s usage.</p>
       </div>
       <div className="flex items-center gap-3 flex-wrap">
-        <ChatGPTButton onClick={() => start()} disabled={status.state === 'waiting'} />
-        {status.state === 'waiting' && <span className="text-[12px] text-muted" role="status">Finish signing in in the window that opened.</span>}
+        <ChatGPTButton onClick={() => start()} disabled={disabled} />
+        <button type="button" className="btn btn-secondary h-[34px]" disabled={disabled} onClick={() => start(true)}>Use another account</button>
       </div>
-      {status.state === 'error' && <Notice kind="error">{status.message}</Notice>}
-      {note && <Notice kind={note.ok ? 'ok' : 'error'}>{note.text}</Notice>}
+      {feedback}
     </div>
   );
 }
@@ -116,7 +133,7 @@ function ChatGPTSignIn({ account, onSignedIn, onSignedOut }: {
 /** Edit one provider: as the main one, or as a backup. */
 function ProviderEditor({ settings, initial, mode, exclude = [], onSaved, onCancel, onTested, onAccount }: {
   settings: Settings; initial: ProviderId; mode: 'main' | 'backup'; exclude?: ProviderId[];
-  onSaved: () => void; onCancel?: () => void; onTested?: (ok: boolean) => void;
+  onSaved: () => void; onCancel?: () => void; onTested?: (ok: boolean | null) => void;
   /** Signed in or out with ChatGPT: load the settings again. */
   onAccount: () => void;
 }) {
@@ -128,6 +145,7 @@ function ProviderEditor({ settings, initial, mode, exclude = [], onSaved, onCanc
   const [showKey, setShowKey] = useState(false);
   const [url, setUrl] = useState(settings.customBaseUrl);
   const [models, setModels] = useState<ModelInfo[]>([]);
+  const modelRequest = useRef(0);
   const [listError, setListError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [result, setResult] = useState<{ ok: boolean; text: string } | null>(null);
@@ -139,6 +157,8 @@ function ProviderEditor({ settings, initial, mode, exclude = [], onSaved, onCanc
   useEffect(() => { setProvider(initial); }, [initial]);
   // Another provider: start its form afresh
   useEffect(() => {
+    modelRequest.current++;
+    setBusy(null);
     setModel(settings.models[provider] || PROVIDERS[provider].defaultModel || '');
     setKey('');
     setReplacing(false);
@@ -156,11 +176,13 @@ function ProviderEditor({ settings, initial, mode, exclude = [], onSaved, onCanc
 
   /** List the models the key can use: tests the key too. `quiet`: only the list, for the model dropdown. */
   const test = async (quiet = false) => {
+    const request = ++modelRequest.current;
     setBusy('Testing');
     setListError(null);
     if (!quiet) setResult(null);
     const started = Date.now();
     const res = await send<{ models: ModelInfo[] }>('LIST_MODELS', { provider, apiKey: key.trim(), customBaseUrl: url.trim() });
+    if (request !== modelRequest.current) return;
     setBusy(null);
     if (quiet) {
       if (res.success) setModels(res.data?.models ?? []);
@@ -177,7 +199,7 @@ function ProviderEditor({ settings, initial, mode, exclude = [], onSaved, onCanc
     const freeCount = list.filter((m) => m.free).length;
     // Signed in: start with the first model the plan offers
     if (preset.signIn) {
-      if (!model.trim() && list[0]) setModel(list[0].id);
+      if (list[0] && !list.some((m) => m.id === model.trim())) setModel(list[0].id);
       setResult({ ok: true, text: `Signed in · ${list.length} models on your plan` });
       onTested?.(true);
       return;
@@ -229,7 +251,19 @@ function ProviderEditor({ settings, initial, mode, exclude = [], onSaved, onCanc
         </Field>
       )}
       {preset.signIn && (
-        <ChatGPTSignIn account={settings.chatgpt} onSignedIn={() => { onAccount(); test(); }} onSignedOut={onAccount} />
+        <ChatGPTSignIn
+          account={settings.chatgpt}
+          onSignedIn={() => { setModels([]); onTested?.(null); onAccount(); test(); }}
+          onSignedOut={() => {
+            modelRequest.current++;
+            setBusy(null);
+            setModels([]);
+            setListError(null);
+            setResult(null);
+            onTested?.(null);
+            onAccount();
+          }}
+        />
       )}
       {needsKey && (
         <div className="sm:col-span-2 flex flex-col gap-[6px]">

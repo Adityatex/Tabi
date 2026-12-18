@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react';
 import { CHECKPOINT_CHOICES, PARALLEL_CHOICES, DEFAULT_PREFS, type AgentPrefs, type ScreenshotMode } from '@/lib/agent/prefs';
 import { Card, ControlRow, Notice, PageHead, Segmented, Select, ToggleRow, savePrefs, send } from '../ui';
+import { STORE_BUILD } from '@/lib/build';
 
 export default function Agent() {
   const [prefs, setPrefs] = useState<AgentPrefs>(DEFAULT_PREFS);
@@ -71,7 +72,8 @@ export default function Agent() {
           on={prefs.nativeTools}
           onChange={(on) => set('nativeTools', on)}
         />
-        <ToggleRow
+        {/* Not in the store build (lib/build.ts) */}
+        {!STORE_BUILD && <ToggleRow
           title="Let the agent run its own code"
           tag="Advanced"
           note="For data the built-in tools can’t reach, the model may write a short script that only reads the page."
@@ -85,7 +87,7 @@ export default function Agent() {
               remove it. Turn this on only when you need it, not while Tabi works on sites with sensitive data.
             </Notice>
           )}
-        </ToggleRow>
+        </ToggleRow>}
       </Card>
     </>
   );

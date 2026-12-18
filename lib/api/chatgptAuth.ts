@@ -79,7 +79,7 @@ export interface PendingSignIn {
 export type SignInStatus =
   | { state: 'idle' }
   | { state: 'waiting' }
-  | { state: 'done'; email: string; planUsage: boolean }
+  | { state: 'done'; email: string; planUsage: boolean; previousRevoked?: boolean }
   | { state: 'error'; message: string };
 
 /** Why a token couldn't be had: sign in again ('auth'), or try again later ('unavailable'). */
@@ -155,6 +155,7 @@ export async function startSignIn(auth: ChatGPTAuth, opts: { fresh?: boolean; re
   // A new registration names the app; signing an account in again names the account
   if (pending.clientId === DYNAMIC_CLIENT) params.set('agent_name_hint', APP_NAME);
   else if (last?.email) params.set('login_hint', last.email);
+  if (opts.fresh) params.set('prompt', 'select_account');
   return { url: `${AUTHORIZE_URL}?${params}`, pending };
 }
 
@@ -299,7 +300,7 @@ export async function completeSignIn(auth: ChatGPTAuth, pending: PendingSignIn, 
   const account: ChatGPTAccount = {
     clientId,
     sub: claims.sub,
-    email: claims.email ?? previous?.email ?? 'your ChatGPT account',
+    email: claims.email ?? (previous?.sub === claims.sub ? previous?.email : undefined) ?? 'your ChatGPT account',
     planUsage: scopes.includes(PLAN_SCOPE),
     scopes,
     accessToken: tokens.access_token,
@@ -352,15 +353,20 @@ export const localAuthStore: AuthStore = {
 // rotate, and spending one twice (refresh_token_reused) ends the sign-in
 let queue: Promise<unknown> = Promise.resolve();
 
+/** Serialize account changes with refreshes so a late refresh can't restore an old session. */
+export function withAuthLock<T>(operation: () => Promise<T>): Promise<T> {
+  const next = queue.then(operation);
+  queue = next.catch(() => {});
+  return next;
+}
+
 /**
  * An access token for a request, refreshed when it's about to run out, or when
  * it's `rejected`, the token the API just refused (unless another request has
  * already replaced it).
  */
 export function accessToken(store: AuthStore = localAuthStore, fetchFn: Fetch = fetch, rejected?: string): Promise<string> {
-  const next = queue.then(() => currentToken(store, fetchFn, rejected));
-  queue = next.catch(() => {});
-  return next;
+  return withAuthLock(() => currentToken(store, fetchFn, rejected));
 }
 
 async function currentToken(store: AuthStore, fetchFn: Fetch, rejected?: string): Promise<string> {
@@ -394,27 +400,35 @@ export async function markSignedOut(store: AuthStore = localAuthStore): Promise<
 }
 
 /**
- * Sign out: revoke the refresh token at OpenAI, then forget the tokens. The
+ * Sign out: forget the tokens locally and revoke the refresh token at OpenAI. The
  * client stays, to sign the same account in again. False if OpenAI couldn't
  * be told (the user can disconnect Tabi in ChatGPT's settings).
  */
 export async function signOut(store: AuthStore = localAuthStore, fetchFn: Fetch = fetch): Promise<boolean> {
-  const auth = await store.get();
-  const account = auth.account;
-  await store.set({ hostId: auth.hostId, lastClient: auth.lastClient });
-  if (!account) return true;
+  const account = await withAuthLock(async () => {
+    const auth = await store.get();
+    await store.set({ hostId: auth.hostId, lastClient: auth.lastClient });
+    return auth.account;
+  });
+  return account ? revokeSession(account, fetchFn) : true;
+}
+
+/** Revoke only the outgoing session, without touching any newly stored account. */
+export async function revokeSession(account: ChatGPTAccount, fetchFn: Fetch = fetch): Promise<boolean> {
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      const config = await (await fetchFn(DISCOVERY_URL)).json();
+      const signal = AbortSignal.timeout(5000);
+      const config = await (await fetchFn(DISCOVERY_URL, { signal })).json();
       const response = await fetchFn(config.revocation_endpoint, {
         method: 'POST',
+        signal,
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({ token: account.refreshToken, token_type_hint: 'refresh_token', client_id: account.clientId }).toString(),
       });
       if (response.ok) return true;
       if (response.status < 500) return false;
     } catch { /* network: try again */ }
-    await new Promise((r) => setTimeout(r, 500 * 2 ** attempt));
+    if (attempt < 2) await new Promise((r) => setTimeout(r, 500 * 2 ** attempt));
   }
   return false;
 }
